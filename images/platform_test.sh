@@ -48,10 +48,19 @@ trap cleanup EXIT INT TERM
 # root.
 PRIME_VERSION=0.0.1
 OPENCODE_VERSION=0.0.2
+CLAUDE_ACP_VERSION=0.0.3
 GH=$WORK/upstream/gh
 NPM=$WORK/upstream/npm
 ASSET_DIR=$GH/PrimeIntellect-ai/prime-agent/releases/download/v$PRIME_VERSION
 mkdir -p "$ASSET_DIR" "$NPM/@opencode/cli-linux-x64" "$NPM/@opencode/cli-linux-arm64" "$WORK/fixtures"
+
+# npm_integrity FILE -- the registry's own digest form, sha512-<base64>.
+npm_integrity() {
+  python3 - "$1" <<'PY'
+import base64, hashlib, sys
+print("sha512-" + base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())
+PY
+}
 
 make_prime_tarball() { # make_prime_tarball ARCH
   local arch=$1 dir
@@ -75,17 +84,43 @@ make_opencode_tarball() { # make_opencode_tarball ARCH NAME
   tar -czf "$NPM/cli-linux-$arch-$OPENCODE_VERSION.tgz" -C "$dir" package
   rm -rf "$dir"
   local digest
-  digest=$(python3 - "$NPM/cli-linux-$arch-$OPENCODE_VERSION.tgz" <<'PY'
-import base64, hashlib, sys
-print("sha512-" + base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())
-PY
-)
+  digest=$(npm_integrity "$NPM/cli-linux-$arch-$OPENCODE_VERSION.tgz")
   python3 - "$NPM/@opencode/cli-linux-$arch/$OPENCODE_VERSION" "$pkg" "http://127.0.0.1:PORT/npm/cli-linux-$arch-$OPENCODE_VERSION.tgz" "$digest" <<'PY'
 import json, sys
 path, name, tarball, integrity = sys.argv[1:5]
 json.dump({"name": name, "version": "0.0.2", "dist": {"tarball": tarball, "integrity": integrity}},
           open(path, "w"), indent=2)
 PY
+}
+
+# make_claude_tarball NAME VERSION ADAPTER -- one package of the adapter's npm
+# tree: its tarball below the registry root, its metadata beside it, and the pin
+# the generated pin file carries. An ADAPTER package also carries dist/index.js,
+# published not executable the way npm's own tarballs are: images/platform.sh is
+# what marks the bin executable.
+make_claude_tarball() { # make_claude_tarball NAME VERSION [ADAPTER]
+  local name=$1 version=$2 adapter=${3:-} base dir metadata digest
+  base=${name##*/}
+  dir=$(mktemp -d "$WORK/fixtures/claude-XXXXXX")
+  mkdir -p "$dir/package"
+  printf '{"name":"%s","version":"%s"}\n' "$name" "$version" > "$dir/package/package.json"
+  if [[ -n $adapter ]]; then
+    mkdir -p "$dir/package/dist"
+    printf '#!/bin/sh\necho a fixture of the claude-agent-acp package\n' > "$dir/package/dist/index.js"
+    chmod 0644 "$dir/package/dist/index.js"
+  fi
+  tar -czf "$NPM/$base-$version.tgz" -C "$dir" package
+  rm -rf "$dir"
+  digest=$(npm_integrity "$NPM/$base-$version.tgz")
+  metadata=$NPM/$name/$version
+  mkdir -p "$(dirname "$metadata")"
+  python3 - "$metadata" "$name" "$version" "http://127.0.0.1:PORT/npm/$base-$version.tgz" "$digest" <<'PY'
+import json, sys
+path, name, version, tarball, integrity = sys.argv[1:6]
+json.dump({"name": name, "version": version, "dist": {"tarball": tarball, "integrity": integrity}},
+          open(path, "w"), indent=2)
+PY
+  printf '%s %s %s\n' "$name" "$version" "$digest"
 }
 
 make_elf() { # make_elf PATH MACHINE  -- a 64-byte ELF header of the given machine
@@ -105,11 +140,21 @@ make_prime_tarball x64
 make_prime_tarball arm64
 make_opencode_tarball x64
 make_opencode_tarball arm64
+# The adapter's npm tree: the adapter, the four packages its package.json
+# resolves to, and the SDK's package for each architecture -- the one entry that
+# differs between the two bundles.
+claude_tree=$(make_claude_tarball @agentclientprotocol/claude-agent-acp "$CLAUDE_ACP_VERSION" adapter)
+claude_tree+=$'\n'$(make_claude_tarball zod 4.0.0)
+claude_tree+=$'\n'$(make_claude_tarball diff 8.0.0)
+claude_tree+=$'\n'$(make_claude_tarball @agentclientprotocol/sdk 2.0.0)
+claude_tree+=$'\n'$(make_claude_tarball @anthropic-ai/claude-agent-sdk 0.3.0)
+claude_x64=$(make_claude_tarball @anthropic-ai/claude-agent-sdk-linux-x64 0.3.0)
+claude_arm64=$(make_claude_tarball @anthropic-ai/claude-agent-sdk-linux-arm64 0.3.0)
 make_elf "$WORK/fixtures/boxd-amd64" amd64
 make_elf "$WORK/fixtures/boxd-arm64" arm64
 
-# The pins images/platform.sh reads, for the fixtures: the same three variables
-# per architecture the repository's images/pins.sh sets.
+# The pins images/platform.sh reads, for the fixtures: the same variables per
+# architecture the repository's images/pins.sh sets.
 sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
 prime_x64=$(sha256_of "$ASSET_DIR/prime-agent-$PRIME_VERSION-linux-x64.tar.gz")
 prime_arm64=$(sha256_of "$ASSET_DIR/prime-agent-$PRIME_VERSION-linux-arm64.tar.gz")
@@ -118,18 +163,28 @@ oc_arm64=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dist
 cat > "$WORK/pins.sh" <<EOF
 PRIME_AGENT_VERSION=$PRIME_VERSION
 OPENCODE_VERSION=$OPENCODE_VERSION
+CLAUDE_ACP_VERSION=$CLAUDE_ACP_VERSION
+CLAUDE_ACP_PKGS="
+$claude_tree
+"
 case \${BOX_ARCH:-} in
   amd64)
     PRIME_AGENT_ARCH=x64
     PRIME_AGENT_SHA256=$prime_x64
     OPENCODE_NPM_PKG=@opencode/cli-linux-x64
     OPENCODE_INTEGRITY=$oc_x64
+    CLAUDE_ACP_PKGS+="
+$claude_x64
+"
     ;;
   arm64)
     PRIME_AGENT_ARCH=arm64
     PRIME_AGENT_SHA256=$prime_arm64
     OPENCODE_NPM_PKG=@opencode/cli-linux-arm64
     OPENCODE_INTEGRITY=$oc_arm64
+    CLAUDE_ACP_PKGS+="
+$claude_arm64
+"
     ;;
   *) printf 'pins.sh: BOX_ARCH must be amd64 or arm64\n' >&2; exit 1 ;;
 esac
@@ -140,14 +195,19 @@ PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); pr
 # The npm metadata carries the tarball URL, which needs the port: it is written
 # with a placeholder above and fixed here.
 python3 - "$NPM" "$PORT" <<'PY'
-import glob, json, sys
+import glob, json, os, sys
 
 npm, port = sys.argv[1], sys.argv[2]
-for path in glob.glob(f"{npm}/@opencode/*/*"):
-    doc = json.load(open(path))
+for path in glob.glob(f"{npm}/**/*", recursive=True):
+    if not os.path.isfile(path):
+        continue
+    try:
+        doc = json.load(open(path))
+    except ValueError:
+        continue
     doc["dist"]["tarball"] = doc["dist"]["tarball"].replace("PORT", port)
     # A proxy registry answers a version's URL with the whole package document.
-    if "arm64" in path:
+    if "opencode" in path and "arm64" in path:
         doc = {"name": doc["name"], "versions": {doc["version"]: doc}}
     json.dump(doc, open(path, "w"), indent=2)
 PY
@@ -202,7 +262,7 @@ print(json.dumps({
     "size": os.path.getsize(path),
     "built_at": built_at,
     "boxd": "1.0.0-test",
-    "tools": {"prime-agent": "0.0.1", "opencode": "0.0.2"},
+    "tools": {"prime-agent": "0.0.1", "opencode": "0.0.2", "claude-agent-acp": "0.0.3"},
 }))
 PY
 )" "$JSON_LINE"
@@ -213,7 +273,15 @@ UNPACKED=$WORK/unpacked
 mkdir -p "$UNPACKED"
 tar -xzf "$ARCHIVE" -C "$UNPACKED"
 TREE=$(cd "$UNPACKED" && find . ! -type d | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
-check "the archive's root is what the guest sees at /opt/box" "./bin/boxctl ./bin/boxd ./bin/opencode ./bin/prime-agent ./lib/no-secrets.sh ./manifest.json ./tools/opencode/bin/opencode ./tools/opencode/package.json ./tools/prime-agent/package.json ./tools/prime-agent/prime-agent ./tools/prime-agent/runtime/README" "$TREE"
+# The adapter's tree is its own files at the tool's root and its dependencies
+# under node_modules/, which is where npm would have put them.
+check "the archive's root is what the guest sees at /opt/box" \
+  "./bin/boxctl ./bin/boxd ./bin/claude-agent-acp ./bin/opencode ./bin/prime-agent ./lib/no-secrets.sh ./manifest.json \
+./tools/claude-agent-acp/dist/index.js ./tools/claude-agent-acp/node_modules/@agentclientprotocol/sdk/package.json \
+./tools/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/package.json \
+./tools/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json ./tools/claude-agent-acp/node_modules/diff/package.json \
+./tools/claude-agent-acp/node_modules/zod/package.json ./tools/claude-agent-acp/package.json \
+./tools/opencode/bin/opencode ./tools/opencode/package.json ./tools/prime-agent/package.json ./tools/prime-agent/prime-agent ./tools/prime-agent/runtime/README" "$TREE"
 check "bin/boxctl is a link to boxd" "boxd" "$(readlink "$UNPACKED/bin/boxctl")"
 # The seal runs the bundle's copy of guest/no-secrets.sh: a bundle without it is a
 # bundle whose boxes cannot be baked.
@@ -222,6 +290,12 @@ check "the bundle carries the guest's no-secrets check" "$(sha256_of "$ROOT/gues
 check "the check is executable" "-rwxr-xr-x" "$(stat -c '%A' "$UNPACKED/lib/no-secrets.sh")"
 check "bin/prime-agent links into the tool's directory" "../tools/prime-agent/prime-agent" "$(readlink "$UNPACKED/bin/prime-agent")"
 check "bin/opencode links into the tool's directory" "../tools/opencode/bin/opencode" "$(readlink "$UNPACKED/bin/opencode")"
+check "bin/claude-agent-acp links into the tool's directory" "../tools/claude-agent-acp/dist/index.js" "$(readlink "$UNPACKED/bin/claude-agent-acp")"
+# npm marks a package's bin executable on install; the tarball does not carry the
+# mode, so the bundle's copy is what makes bin/claude-agent-acp runnable.
+check "the adapter's entrypoint is executable" "-rwxr-xr-x" "$(stat -c '%A' "$UNPACKED/tools/claude-agent-acp/dist/index.js")"
+check "the adapter's dependencies are its own node_modules" "present" "$([[ -f $UNPACKED/tools/claude-agent-acp/node_modules/zod/package.json ]] && echo present || echo missing)"
+check "the bundle carries the arm64 SDK only in an arm64 bundle" "absent" "$([[ -e $UNPACKED/tools/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64 ]] && echo present || echo absent)"
 check "boxd is the binary that was given" "$(sha256_of "$WORK/fixtures/boxd-amd64")" "$(sha256_of "$UNPACKED/bin/boxd")"
 check "the prime-agent package.json travels beside its binary" "present" "$([[ -f $UNPACKED/tools/prime-agent/package.json ]] && echo present || echo missing)"
 
@@ -234,7 +308,7 @@ print(json.dumps({
     "version": "9.9.9",
     "arch": "amd64",
     "boxd": "1.0.0-test",
-    "tools": {"prime-agent": "0.0.1", "opencode": "0.0.2"},
+    "tools": {"prime-agent": "0.0.1", "opencode": "0.0.2", "claude-agent-acp": "0.0.3"},
     "addons": None,
     "built_at": "2026-11-04T00:00:00Z",
 }, sort_keys=True))
@@ -280,10 +354,13 @@ run_platform --version 9.9.10 --arch amd64 --boxd "$WORK/fixtures/boxd-amd64" \
   --boxd-version 1.0.0-test --addons "$ADDONS_SRC" --out "$OUT" --built-at "$BUILD_AT"
 check "a build with add-ons exits 0" "0" "$PLATFORM_STATUS"
 WITH_ADDONS=$OUT/box-platform-9.9.10-linux-amd64.tar.gz
-if tar -tzf "$WITH_ADDONS" | grep -qx './addons/plugin/index.js'; then
+# The listing is read once: a tar whose reader stops early is a tar killed by
+# SIGPIPE, which pipefail would report as a failure of the pipeline.
+WITH_ADDONS_LISTING=$(tar -tzf "$WITH_ADDONS")
+if grep -qx './addons/plugin/index.js' <<<"$WITH_ADDONS_LISTING"; then
   pass "the add-ons are in the bundle at addons/"
 else
-  fail "the add-ons are in the bundle at addons/ ($(tar -tzf "$WITH_ADDONS" | tr '\n' ' '))"
+  fail "the add-ons are in the bundle at addons/ ($(tr '\n' ' ' <<<"$WITH_ADDONS_LISTING"))"
 fi
 check "the manifest records what was packed" \
   "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]), sort_keys=True))' "$ADDONS_JSON")" \
@@ -314,8 +391,13 @@ doc = json.loads(raw)
 print(doc["version"], doc["arch"])
 PY
 )"
+  ARM_LISTING=$(tar -tzf "$ARM_ARCHIVE")
   check "the arm64 bundle carries the arm64 executors" "present" \
-    "$(tar -tzf "$ARM_ARCHIVE" | grep -qx './tools/prime-agent/prime-agent' && echo present || echo missing)"
+    "$(grep -qx './tools/prime-agent/prime-agent' <<<"$ARM_LISTING" && echo present || echo missing)"
+  check "the arm64 bundle carries the arm64 Claude SDK" "present" \
+    "$(grep -qx './tools/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/package.json' <<<"$ARM_LISTING" && echo present || echo missing)"
+  check "the arm64 bundle carries no amd64 Claude SDK" "absent" \
+    "$(grep -qx './tools/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/package.json' <<<"$ARM_LISTING" && echo present || echo absent)"
 fi
 
 # --- what is refused ----------------------------------------------------------
@@ -344,6 +426,25 @@ case $PLATFORM_ERR in
   *sha256*) pass "the refusal names the digest" ;;
   *) fail "the refusal names the digest (it said '$PLATFORM_ERR')" ;;
 esac
+# The adapter's tree is pinned the way the other executors are: a package the
+# registry serves that is not the pin stops the build.
+sed -e 's#^\(@agentclientprotocol/claude-agent-acp 0.0.3 \)sha512-.*#\1sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==#' \
+  "$WORK/pins.sh" > "$WORK/pins-bad-acp.sh"
+set +e
+BOX_PINS_FILE=$WORK/pins-bad-acp.sh \
+  BOX_MIRROR_GITHUB=http://127.0.0.1:$PORT/gh \
+  BOX_MIRROR_NPM=http://127.0.0.1:$PORT/npm \
+  "$PLATFORM" --version 9.9.9 --arch amd64 --boxd "$WORK/fixtures/boxd-amd64" \
+  --boxd-version 1.0.0-test --out "$WORK/out-bad" --built-at "$BUILD_AT" 2>"$WORK/platform.err"
+PLATFORM_STATUS=$?
+set -e
+PLATFORM_ERR=$(cat "$WORK/platform.err")
+if [[ $PLATFORM_STATUS -ne 0 ]]; then pass "a package that does not match its integrity is refused"; else fail "a package that does not match its integrity is refused"; fi
+case $PLATFORM_ERR in
+  *sha512*) pass "the refusal names the npm digest" ;;
+  *) fail "the refusal names the npm digest (it said '$PLATFORM_ERR')" ;;
+esac
+
 if [[ -e $WORK/out-bad/box-platform-9.9.9-linux-amd64.tar.gz ]]; then
   fail "no archive is written for a refused build"
 else

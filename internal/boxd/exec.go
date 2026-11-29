@@ -429,8 +429,14 @@ func (o *opencodeExecutor) TranscriptIDs(string) []string { return nil }
 
 // --------------------------------------------------------------- claude -----
 
-// claudeExecutor runs the Zed claude-code ACP adapter. Like opencode it keeps no
-// transcript of ours, so it cannot resume a session.
+// claudeExecutor runs @agentclientprotocol/claude-agent-acp, the Agent Client
+// Protocol adapter for Claude Code. It takes the model through the ACP "model"
+// config option, which session.go sets after session/new, and it accepts the
+// model as a bare id or with a gateway's provider prefix ("sonnet",
+// "claude-sonnet-5-5", "shady2k-gateway/claude-sonnet-5-5").
+//
+// Like opencode it keeps its transcripts in its own home rather than in a
+// directory of ours, so it cannot resume a session (docs/known-limits.md).
 type claudeExecutor struct {
 	bin         string
 	envFile     string
@@ -448,7 +454,7 @@ func (c *claudeExecutor) Probe(ctx context.Context) ExecutorInfo {
 	info := ExecutorInfo{Name: "claude"}
 	path, err := exec.LookPath(c.bin)
 	if err != nil {
-		info.Reason = fmt.Sprintf("claude-code-acp not found (%q); install @zed-industries/claude-code-acp from the npm registry and add it to the platform bundle the box mounts", c.bin)
+		info.Reason = fmt.Sprintf("claude-agent-acp not found (%q); the platform bundle carries it as bin/claude-agent-acp (images/pins.sh pins @agentclientprotocol/claude-agent-acp), and it runs on the image's node", c.bin)
 		return info
 	}
 	if v, err := probeVersion(ctx, path, probeEnv(c.dirs, c.platformBin), "--version"); err == nil {
@@ -467,13 +473,12 @@ func (c *claudeExecutor) Env() ([]string, error) {
 	return executorEnv(c.envFile, c.dirs, c.platformBin, nil)
 }
 
-func (c *claudeExecutor) Argv(spec ExecSpec) ([]string, []string, error) {
+// Argv starts the adapter with no arguments: the model of the turn is an ACP
+// config option, not an environment variable the adapter would ignore.
+func (c *claudeExecutor) Argv(ExecSpec) ([]string, []string, error) {
 	env, err := c.Env()
 	if err != nil {
 		return nil, nil, err
-	}
-	if spec.Model != "" {
-		env = appendFiltered(env, "BOX_MODEL", "BOX_MODEL="+spec.Model)
 	}
 	return []string{c.bin}, env, nil
 }
@@ -723,8 +728,9 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // modelOption applies the requested model through the ACP config option when an
 // adapter exposes one, which is how non-prime adapters pick a model without
-// command line flags. Failures are not fatal: the adapter's own configuration
-// stays in charge.
+// command line flags. What a missing or refused option means is the caller's
+// decision: claude's turn fails, the other adapters keep their own
+// configuration in charge (session.go).
 func modelOption(configOptions []configOption, model string) (configID, value string, ok bool) {
 	provider, name := splitModel(model)
 	for _, o := range configOptions {
@@ -742,6 +748,27 @@ func modelOption(configOptions []configOption, model string) (configID, value st
 		}
 	}
 	return "", "", false
+}
+
+// configValueOf reads the value a session/set_config_option response reports for
+// a config id: empty when the response names none, as a fake or an adapter that
+// answers nothing does.
+func configValueOf(raw json.RawMessage, id string) string {
+	var res struct {
+		ConfigOptions []struct {
+			ID           string `json:"id"`
+			CurrentValue string `json:"currentValue"`
+		} `json:"configOptions"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return ""
+	}
+	for _, o := range res.ConfigOptions {
+		if o.ID == id {
+			return o.CurrentValue
+		}
+	}
+	return ""
 }
 
 // pathOf is PATH in env, "" when it is not set.

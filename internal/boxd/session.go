@@ -31,7 +31,7 @@ type DaemonConfig struct {
 	LocalDir   string    // files the driver copies in (default /etc/box/local)
 	PrimeAgent string    // prime-agent binary (default: PATH)
 	OpenCode   string    // opencode binary (default: PATH)
-	ClaudeACP  string    // claude-code-acp binary (default: PATH)
+	ClaudeACP  string    // claude-agent-acp binary (default: PATH)
 	Journal    io.Writer // event feed destination (stdout in the guest)
 	// AddonsDir is the image's addons directory (default <platform dir>/addons,
 	// i.e. /opt/box/addons).
@@ -175,7 +175,7 @@ func (c DaemonConfig) withDefaults() DaemonConfig {
 		c.OpenCode = "opencode"
 	}
 	if c.ClaudeACP == "" {
-		c.ClaudeACP = "claude-code-acp"
+		c.ClaudeACP = "claude-agent-acp"
 	}
 	if c.CancelGrace == 0 {
 		c.CancelGrace = 5 * time.Second
@@ -1496,19 +1496,61 @@ func (s *session) ensureExecutor() (*proc, bool, error) {
 
 	// Adapters other than prime pick the model through their config option; the
 	// prime adapter gets it on the command line.
-	if meta.Executor != "prime" && len(ns.ConfigOptions) > 0 && meta.Model != "" {
+	if meta.Executor != "prime" && meta.Model != "" {
 		var opts []configOption
 		for _, o := range ns.ConfigOptions {
 			opts = append(opts, configOption{ID: o.ID, Name: o.Name, CurrentValue: o.CurrentValue})
 		}
-		if id, value, ok := modelOption(opts, meta.Model); ok {
+		// A claude turn must run the model it was asked for: the adapter would
+		// otherwise answer on its own default as if it were that one, so a model
+		// that cannot be selected ends the turn here, before the prompt is sent.
+		// The other adapters keep their configuration in charge, and the journal
+		// records what happened.
+		strict := meta.Executor == "claude"
+		fail := func(msg string) error {
+			if !strict {
+				s.log.emit(KindError, 0, msg, nil)
+				return nil
+			}
+			client.Kill()
+			client.Shutdown(2 * time.Second)
+			logFile.Close()
+			return Errorf(CodeExecutor, "%s", msg)
+		}
+		if id, value, ok := modelOption(opts, meta.Model); !ok {
+			msg := fmt.Sprintf("%s offers no model option, so the session runs its own default instead of %s", meta.Executor, meta.Model)
+			if strict {
+				msg = fmt.Sprintf("%s offers no model option, so the turn cannot run on %s", meta.Executor, meta.Model)
+			}
+			if err := fail(msg); err != nil {
+				return nil, false, err
+			}
+		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, err := client.Call(ctx, "session/set_config_option", map[string]any{
+			raw, err := client.Call(ctx, "session/set_config_option", map[string]any{
 				"sessionId": ns.SessionID, "configId": id, "value": value,
 			})
 			cancel()
-			if err != nil {
-				s.log.emit(KindError, 0, fmt.Sprintf("could not select model %s through the adapter: %s", meta.Model, oneLine(err.Error(), 120)), nil)
+			selected := ""
+			if err == nil {
+				selected = configValueOf(raw, id)
+			}
+			var msg string
+			switch {
+			case err != nil:
+				msg = fmt.Sprintf("could not select model %s through the adapter: %s", meta.Model, oneLine(err.Error(), 120))
+			case selected == "" && strict:
+				msg = fmt.Sprintf("%s did not confirm a model for %s", meta.Executor, meta.Model)
+			case selected != "":
+				// The adapter resolves what it was asked for ("claude-sonnet-5-5",
+				// "shady2k-gateway/claude-sonnet-5-5") to the model it lists, so the
+				// journal says which one the turn really runs.
+				s.m.cfg.logf("session %s: model %s (asked for %s)", meta.ID, selected, meta.Model)
+			}
+			if msg != "" {
+				if err := fail(msg); err != nil {
+					return nil, false, err
+				}
 			}
 		}
 	}

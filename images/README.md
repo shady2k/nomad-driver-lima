@@ -83,8 +83,9 @@ it has for the platform is:
   `disk_gib`: Lima grows a disk and refuses to shrink one.
 
 The bundle is what changes often: `bin/boxd`, `bin/boxctl`, `bin/prime-agent`,
-`bin/opencode`, their `tools/<name>/` trees, the operator's `addons/`, and a
-`manifest.json` naming the version, the boxd and the tool versions.
+`bin/opencode`, `bin/claude-agent-acp`, their `tools/<name>/` trees, the
+operator's `addons/`, and a `manifest.json` naming the version, the boxd and the
+tool versions.
 `docs/guest-image.md` has the layout and the rules an archive has to follow. Two
 things about building it: it needs no VM and no root (the executors are fetched
 as their own per-architecture tarballs, so an `arm64` bundle builds on an `amd64`
@@ -116,10 +117,11 @@ from the binary itself when the build host can run it).
 
 `images/pins.sh` is the one place the executors' versions and digests are
 written down: prime-agent's release version and the sha256 of each linux tarball,
-opencode's npm version, the per-architecture npm package and its integrity. A
-version bump is a new pin -- a download that does not match stops the build. A
-bundle built for another set is a bundle built by other means;
-`docs/guest-image.md` is what it has to look like.
+opencode's npm version, the per-architecture npm package and its integrity, and
+claude-agent-acp's npm version with its whole tree -- every package it resolves
+to, by name, version and integrity. A version bump is a new pin -- a download
+that does not match stops the build. A bundle built for another set is a bundle
+built by other means; `docs/guest-image.md` is what it has to look like.
 
 ## Extra files in every box: the bundle's add-ons
 
