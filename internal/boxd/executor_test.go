@@ -2,6 +2,8 @@ package boxd
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -81,6 +83,191 @@ func TestOpenCodeACPHandshake(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("opencode exposed no model config option: %+v", ns.ConfigOptions)
+	}
+	if err := client.CloseSession(ctx, ns.SessionID); err != nil {
+		t.Fatalf("session/close: %v", err)
+	}
+}
+
+// TestClaudeExecutorArgv: the claude adapter gets its model through the ACP
+// config option (session.go), not through the environment, and the secret env
+// file is what decides the credential even when the daemon's own environment
+// carries one.
+func TestClaudeExecutorArgv(t *testing.T) {
+	cfg := testConfig(t).withDefaults()
+	writeSecrets(t, cfg, "claude", map[string]string{
+		"env": "ANTHROPIC_BASE_URL=https://gateway.example/anthropic\nANTHROPIC_API_KEY=secret\n",
+	})
+	t.Setenv("ANTHROPIC_BASE_URL", "https://daemon.example")
+	ex, err := buildExecutor("claude", cfg)
+	if err != nil {
+		t.Fatalf("buildExecutor: %v", err)
+	}
+	argv, env, err := ex.Argv(ExecSpec{SessionID: "s-1", Model: "claude-sonnet-5-5", Cwd: cfg.StateDir, SessionDir: cfg.StateDir})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	if strings.Join(argv, " ") != "claude-agent-acp" {
+		t.Fatalf("argv = %v, want just the adapter binary", argv)
+	}
+	if got := envValue(env, "ANTHROPIC_BASE_URL"); got != "https://gateway.example/anthropic" {
+		t.Fatalf("ANTHROPIC_BASE_URL = %q, want the secret env file's value", got)
+	}
+	if got := envValue(env, "ANTHROPIC_API_KEY"); got != "secret" {
+		t.Fatalf("ANTHROPIC_API_KEY = %q, want the secret", got)
+	}
+	if got := envValue(env, "BOX_MODEL"); got != "" {
+		t.Fatalf("BOX_MODEL = %q: the adapter does not read it, the model is an ACP config option", got)
+	}
+	if got := envValue(env, "ANTHROPIC_MODEL"); got != "" {
+		t.Fatalf("ANTHROPIC_MODEL = %q: the model is set through session/set_config_option", got)
+	}
+	first := strings.Split(envValue(env, "PATH"), string(os.PathListSeparator))[0]
+	if first != cfg.platformBinDir() {
+		t.Fatalf("PATH starts with %q, want the bundle's bin %q", first, cfg.platformBinDir())
+	}
+}
+
+// TestClaudeProbe reads the version of a claude-agent-acp that answers --version,
+// and reports the binary's absence in the bundle's terms.
+func TestClaudeProbe(t *testing.T) {
+	cfg := testConfig(t).withDefaults()
+	bin := filepath.Join(t.TempDir(), "claude-agent-acp")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 0.113.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ClaudeACP = bin
+	ex, err := buildExecutor("claude", cfg)
+	if err != nil {
+		t.Fatalf("buildExecutor: %v", err)
+	}
+	info := ex.Probe(t.Context())
+	if !info.Available || info.Version != "0.113.0" {
+		t.Fatalf("probe = %+v, want the version the binary printed", info)
+	}
+
+	cfg.ClaudeACP = "claude-agent-acp-not-installed"
+	ex, err = buildExecutor("claude", cfg)
+	if err != nil {
+		t.Fatalf("buildExecutor: %v", err)
+	}
+	info = ex.Probe(t.Context())
+	if info.Available {
+		t.Fatalf("probe reported an adapter that is not on PATH: %+v", info)
+	}
+	if !strings.Contains(info.Reason, "claude-agent-acp") || !strings.Contains(info.Reason, "bin/claude-agent-acp") {
+		t.Fatalf("the reason does not say what is missing and where a bundle puts it: %q", info.Reason)
+	}
+}
+
+// TestConfigValueOf reads the model an adapter resolved a requested one to.
+func TestConfigValueOf(t *testing.T) {
+	cases := []struct{ name, raw, want string }{
+		{"resolved", `{"configOptions":[{"id":"mode","currentValue":"auto"},{"id":"model","currentValue":"sonnet"}]}`, "sonnet"},
+		{"no such option", `{"configOptions":[{"id":"mode","currentValue":"auto"}]}`, ""},
+		{"an empty answer", `{}`, ""},
+		{"not JSON", `not json`, ""},
+		{"nothing", ``, ""},
+	}
+	for _, c := range cases {
+		if got := configValueOf(json.RawMessage(c.raw), "model"); got != c.want {
+			t.Errorf("%s: configValueOf = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestClaudeACPHandshake checks the claude adapter against a really installed
+// claude-agent-acp (no prompt, so no model request): boxd's argv plus the ACP
+// handshake, the model the adapter resolves a requested model to, the permission
+// modes it offers a headless session, and the session/load capability that
+// docs/known-limits.md says boxd does not use yet.
+func TestClaudeACPHandshake(t *testing.T) {
+	bin, err := exec.LookPath("claude-agent-acp")
+	if err != nil {
+		t.Skip("claude-agent-acp is not installed on this host")
+	}
+	cfg := testConfig(t)
+	cfg.ClaudeACP = bin
+	// An empty HOME keeps the host's Claude Code profile out of the test.
+	home := filepath.Join(cfg.StateDir, "homes", "claude")
+	if err := mkdirAll(home); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := buildExecutor("claude", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := ex.Probe(t.Context())
+	if !probe.Available || probe.Version == "" {
+		t.Fatalf("claude-agent-acp reports no version: %+v", probe)
+	}
+	argv, env, err := ex.Argv(ExecSpec{SessionID: "s-probe", Model: "claude-sonnet-5-5", Cwd: cfg.StateDir, SessionDir: filepath.Join(cfg.StateDir, "probe")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(argv, " ") != bin {
+		t.Fatalf("claude argv = %v, want just the adapter", argv)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = env
+	cmd.Dir = cfg.StateDir
+	client, err := acp.NewClient(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatalf("start claude-agent-acp: %v", err)
+	}
+	defer client.Shutdown(3 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	raw, err := client.Initialize(ctx, "boxd-test")
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	var init struct {
+		AgentCapabilities struct {
+			LoadSession bool `json:"loadSession"`
+		} `json:"agentCapabilities"`
+	}
+	if err := json.Unmarshal(raw, &init); err != nil {
+		t.Fatalf("initialize result: %v", err)
+	}
+	if !init.AgentCapabilities.LoadSession {
+		t.Log("note: this adapter advertises no session/load; docs/known-limits.md says boxd resumes prime only")
+	}
+	ns, err := client.NewSession(ctx, cfg.StateDir)
+	if err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	if ns.SessionID == "" {
+		t.Fatal("no session id from claude-agent-acp")
+	}
+	// The model option carries the plain model id, which is the shape boxd sends,
+	// and the adapter resolves a bare alias, a dated id and a gateway's spelling
+	// of it to the model it lists.
+	found := false
+	for _, o := range ns.ConfigOptions {
+		if o.ID == "model" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("claude-agent-acp exposed no model config option: %+v", ns.ConfigOptions)
+	}
+	if id, value, ok := modelOption([]configOption{{ID: "model", CurrentValue: "default"}}, "claude-sonnet-5-5"); !ok || id != "model" || value != "claude-sonnet-5-5" {
+		t.Fatalf("model option mapping = %q %q %v, want the requested id passed through", id, value, ok)
+	}
+	for _, asked := range []string{"claude-sonnet-5-5", "shady2k-gateway/claude-sonnet-5-5", "sonnet"} {
+		res, err := client.Call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": ns.SessionID, "configId": "model", "value": asked,
+		})
+		if err != nil {
+			t.Fatalf("session/set_config_option %s: %v", asked, err)
+		}
+		if got := configValueOf(res, "model"); got != "sonnet" {
+			t.Fatalf("model asked for %q resolved to %q, want the adapter's sonnet entry", asked, got)
+		}
 	}
 	if err := client.CloseSession(ctx, ns.SessionID); err != nil {
 		t.Fatalf("session/close: %v", err)

@@ -31,7 +31,7 @@ type DaemonConfig struct {
 	LocalDir   string    // files the driver copies in (default /etc/box/local)
 	PrimeAgent string    // prime-agent binary (default: PATH)
 	OpenCode   string    // opencode binary (default: PATH)
-	ClaudeACP  string    // claude-code-acp binary (default: PATH)
+	ClaudeACP  string    // claude-agent-acp binary (default: PATH)
 	Journal    io.Writer // event feed destination (stdout in the guest)
 	// AddonsDir is the image's addons directory (default <platform dir>/addons,
 	// i.e. /opt/box/addons).
@@ -175,7 +175,7 @@ func (c DaemonConfig) withDefaults() DaemonConfig {
 		c.OpenCode = "opencode"
 	}
 	if c.ClaudeACP == "" {
-		c.ClaudeACP = "claude-code-acp"
+		c.ClaudeACP = "claude-agent-acp"
 	}
 	if c.CancelGrace == 0 {
 		c.CancelGrace = 5 * time.Second
@@ -1503,13 +1503,22 @@ func (s *session) ensureExecutor() (*proc, bool, error) {
 		}
 		if id, value, ok := modelOption(opts, meta.Model); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, err := client.Call(ctx, "session/set_config_option", map[string]any{
+			raw, err := client.Call(ctx, "session/set_config_option", map[string]any{
 				"sessionId": ns.SessionID, "configId": id, "value": value,
 			})
 			cancel()
 			if err != nil {
 				s.log.emit(KindError, 0, fmt.Sprintf("could not select model %s through the adapter: %s", meta.Model, oneLine(err.Error(), 120)), nil)
+			} else if selected := configValueOf(raw, id); selected != "" {
+				// The adapter resolves what it was asked for ("claude-sonnet-5-5",
+				// "shady2k-gateway/claude-sonnet-5-5") to the model it lists, so the
+				// journal says which one the turn really runs.
+				s.m.cfg.logf("session %s: model %s (asked for %s)", meta.ID, selected, meta.Model)
 			}
+		} else {
+			// A model was asked for and the adapter has no option to take it: the
+			// silent answer would be a turn on a model nobody chose.
+			s.log.emit(KindError, 0, fmt.Sprintf("%s offers no model option, so the session runs its own default instead of %s", meta.Executor, meta.Model), nil)
 		}
 	}
 

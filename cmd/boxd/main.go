@@ -50,7 +50,7 @@ func runDaemon(args []string) int {
 	localDir := fs.String("local-dir", "/etc/box/local", "files the Nomad driver copies into the box")
 	primeAgent := fs.String("prime-agent", "prime-agent", "prime-agent binary")
 	opencode := fs.String("opencode", "opencode", "opencode binary")
-	claudeACP := fs.String("claude-acp", "claude-code-acp", "claude-code-acp binary")
+	claudeACP := fs.String("claude-acp", "claude-agent-acp", "claude-agent-acp binary")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	printUnit := fs.Bool("print-unit", false,
 		"print the systemd unit for a box that mounts the platform bundle at /opt/box and exit (it runs /opt/box/bin/boxd)")
