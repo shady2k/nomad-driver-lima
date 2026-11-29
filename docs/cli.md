@@ -935,9 +935,9 @@ session is created anyway and the exit code stays `0`.
 `--model` takes `<provider>/<model>` or, for an adapter that carries its own list
 of models, the model id alone. `claude` accepts both `claude-sonnet-5-5` and
 `shady2k-gateway/claude-sonnet-5-5` and resolves either to the model its adapter
-lists (`sonnet`); a model it does not know is refused by the adapter, which the
-journal records as an error (`box events`) while the session runs the adapter's
-default model.
+lists (`sonnet`); a model it does not know is refused by the adapter, and the
+turn fails before anything is sent (`box wait` and `box events` show the error)
+instead of running on the adapter's default model.
 
 ### `box session ls <id>`
 

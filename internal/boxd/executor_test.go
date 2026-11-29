@@ -3,10 +3,12 @@ package boxd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -98,6 +100,10 @@ func TestClaudeExecutorArgv(t *testing.T) {
 	writeSecrets(t, cfg, "claude", map[string]string{
 		"env": "ANTHROPIC_BASE_URL=https://gateway.example/anthropic\nANTHROPIC_API_KEY=secret\n",
 	})
+	// The executor inherits the daemon's own environment: a value set here would
+	// be what the assertions below read instead of the decision boxd makes.
+	t.Setenv("ANTHROPIC_MODEL", "")
+	t.Setenv("BOX_MODEL", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "https://daemon.example")
 	ex, err := buildExecutor("claude", cfg)
 	if err != nil {
@@ -125,6 +131,122 @@ func TestClaudeExecutorArgv(t *testing.T) {
 	first := strings.Split(envValue(env, "PATH"), string(os.PathListSeparator))[0]
 	if first != cfg.platformBinDir() {
 		t.Fatalf("PATH starts with %q, want the bundle's bin %q", first, cfg.platformBinDir())
+	}
+}
+
+// fakeClaudeAdapter makes the executable a claude session starts: fakeacp with
+// no arguments, which is how boxd starts an adapter that takes its model as an
+// ACP config option, and the model option behaviour of one test case (see
+// fakeacp's --config).
+func fakeClaudeAdapter(t *testing.T, sessionDir, config string) string {
+	t.Helper()
+	shim := filepath.Join(t.TempDir(), "claude-agent-acp")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q --mode acp --session-dir %q --config %q\n", buildFake(t), sessionDir, config)
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+		t.Fatalf("write the fake claude adapter: %v", err)
+	}
+	return shim
+}
+
+// fakeAdapterPID is the process the last start of the fake adapter left, from
+// the argv log it appends its own pid to.
+func fakeAdapterPID(t *testing.T, dir string) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "fake-argv.log"))
+	if err != nil {
+		t.Fatalf("the fake adapter did not start: %v", err)
+	}
+	var last struct {
+		PID int `json:"pid"`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "" {
+			_ = json.Unmarshal([]byte(line), &last)
+		}
+	}
+	if last.PID == 0 {
+		t.Fatalf("the fake adapter's argv log names no pid: %s", b)
+	}
+	return last.PID
+}
+
+// fakeAdapterTranscript is everything the fake adapter wrote about its ACP
+// sessions: the transcript of every session it opened.
+func fakeAdapterTranscript(t *testing.T, dir string) string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	if err != nil {
+		t.Fatalf("glob the adapter's transcripts: %v", err)
+	}
+	var b strings.Builder
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		b.Write(data)
+	}
+	return b.String()
+}
+
+// TestClaudeFailsTheTurnWhenTheModelIsNotSelected: a claude turn that asked for a
+// model runs only when the adapter confirmed one. Every other answer -- no config
+// option at all, none for the model, a refused one, or no confirmation -- ends
+// the turn before session/prompt is sent, and the adapter process is gone. The
+// adapters other than claude keep their own configuration in charge
+// (TestOpenCodeACPHandshake).
+func TestClaudeFailsTheTurnWhenTheModelIsNotSelected(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string // fakeacp --config
+		prompt bool
+		want   string // what the turn's error must name
+	}{
+		{"no config options", "no-options", false, "offers no model option"},
+		{"no model option", "no-model", false, "offers no model option"},
+		{"the adapter refuses the model", "refuse", false, "could not select model"},
+		{"the adapter confirms nothing", "", false, "did not confirm a model"},
+		{"the adapter confirms the model", "confirm", true, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			dir := filepath.Join(cfg.StateDir, "adapter")
+			cfg.ClaudeACP = fakeClaudeAdapter(t, dir, c.config)
+			m := newManager(t, cfg)
+			s := mustSession(t, m, "claude", "claude-sonnet-5-5")
+			if _, err := m.Send(s.ID, "say:hello"); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			tr := waitTurn(t, m, s.ID, 1)
+			pid := fakeAdapterPID(t, dir)
+			if c.prompt {
+				if tr.State != TurnDone || tr.Text != "hello" {
+					t.Fatalf("turn = %q %q (%s), want the adapter's answer", tr.State, tr.Text, tr.Error)
+				}
+				return
+			}
+			if tr.State != TurnError {
+				t.Fatalf("turn = %q %q, want error", tr.State, tr.Text)
+			}
+			if !strings.Contains(tr.Error, c.want) {
+				t.Fatalf("turn error = %q, want %q", tr.Error, c.want)
+			}
+			if text := fakeAdapterTranscript(t, dir); strings.Contains(text, `"type":"prompt"`) {
+				t.Fatalf("session/prompt was sent although the model was not selected: %s", text)
+			}
+			if evs := allEvents(t, m, s.ID); !hasKind(evs, KindError) {
+				t.Fatalf("events = %v, want an error event", kinds(evs))
+			}
+			// The adapter a failed selection started does not outlive it.
+			deadline := time.Now().Add(5 * time.Second)
+			for syscall.Kill(pid, 0) == nil && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if syscall.Kill(pid, 0) == nil {
+				t.Fatalf("the adapter (pid %d) is still running after the turn failed", pid)
+			}
+		})
 	}
 }
 
@@ -176,6 +298,24 @@ func TestConfigValueOf(t *testing.T) {
 	}
 }
 
+// stopAdapter kills the process group an adapter was started in and waits for it
+// to be gone. The adapter is a group leader (Setpgid), and claude-agent-acp starts
+// Claude Code as its child: that child writes its own files (~/.claude.json) while
+// it exits, after the ACP process itself is reaped. t.TempDir() removing the HOME
+// it writes into would otherwise fail with "directory not empty".
+func stopAdapter(t *testing.T, client *acp.Client, pid int) {
+	t.Helper()
+	client.Kill()
+	<-client.Reaped()
+	deadline := time.Now().Add(10 * time.Second)
+	for syscall.Kill(-pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("the adapter's process group %d is still running", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestClaudeACPHandshake checks the claude adapter against a really installed
 // claude-agent-acp (no prompt, so no model request): boxd's argv plus the ACP
 // handshake, the model the adapter resolves a requested model to, the permission
@@ -211,6 +351,9 @@ func TestClaudeACPHandshake(t *testing.T) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Dir = cfg.StateDir
+	// The adapter's own process group, as session.go starts it: the group is what
+	// the test stops, children included.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	client, err := acp.NewClient(cmd)
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +361,7 @@ func TestClaudeACPHandshake(t *testing.T) {
 	if err := client.Start(); err != nil {
 		t.Fatalf("start claude-agent-acp: %v", err)
 	}
-	defer client.Shutdown(3 * time.Second)
+	t.Cleanup(func() { stopAdapter(t, client, cmd.Process.Pid) })
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	raw, err := client.Initialize(ctx, "boxd-test")

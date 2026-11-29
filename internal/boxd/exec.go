@@ -728,8 +728,9 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // modelOption applies the requested model through the ACP config option when an
 // adapter exposes one, which is how non-prime adapters pick a model without
-// command line flags. Failures are not fatal: the adapter's own configuration
-// stays in charge.
+// command line flags. What a missing or refused option means is the caller's
+// decision: claude's turn fails, the other adapters keep their own
+// configuration in charge (session.go).
 func modelOption(configOptions []configOption, model string) (configID, value string, ok bool) {
 	provider, name := splitModel(model)
 	for _, o := range configOptions {

@@ -4,7 +4,7 @@
 //
 // It is started the way boxd starts prime-agent:
 //
-//	fakeacp --mode acp --session-dir DIR --provider P --model M [-r ROOT]
+//	fakeacp --mode acp --session-dir DIR --provider P --model M [-r ROOT] [--config MODE]
 //
 // Behaviour is chosen by the prompt text:
 //
@@ -20,6 +20,15 @@
 //	                and leave it running: the tool that outlives its turn
 //	"say:<text>"    answer with <text>
 //	anything else   echo the prompt back
+//
+// --config chooses what the agent does with the model config option, which is
+// how an adapter other than prime is asked for a model:
+//
+//	""           a model option, and set_config_option answers nothing
+//	"no-options" session/new answers without configOptions
+//	"no-model"   session/new answers with a mode option only
+//	"refuse"     set_config_option answers a JSON-RPC error
+//	"confirm"    set_config_option answers with the value it was given
 //
 // Every start appends its argv to <session-dir>/fake-argv.log, so a test can
 // prove that a resumed session was really started with "-r <root id>".
@@ -63,6 +72,7 @@ type agent struct {
 	cancelled bool
 	deaf      bool
 	booted    bool
+	config    string // --config: how the model config option behaves
 }
 
 func main() {
@@ -73,6 +83,7 @@ func main() {
 		model      string
 		resume     string
 		showVer    bool
+		config     string
 	)
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
@@ -95,6 +106,8 @@ func main() {
 			model = next()
 		case "-r", "--resume":
 			resume = next()
+		case "--config":
+			config = next()
 		case "--version":
 			showVer = true
 		}
@@ -126,6 +139,7 @@ func main() {
 		rootID:  resume,
 		dir:     sessionDir,
 		resumed: resume,
+		config:  config,
 	}
 	a.logArgv(os.Args[1:], provider, model)
 	a.writeTranscript(fmt.Sprintf(`{"type":"session_start","root":%q,"provider":%q,"model":%q}`, resume, provider, model))
@@ -219,15 +233,39 @@ func (a *agent) handle(m rpcMsg) {
 		a.booted = true
 		a.sessionID = newID()
 		a.writeTranscript(fmt.Sprintf(`{"type":"session_new","acp":%q,"root":%q}`, a.sessionID, a.rootID))
-		a.reply(m.ID, map[string]any{
-			"sessionId": a.sessionID,
-			"configOptions": []any{map[string]any{
+		res := map[string]any{"sessionId": a.sessionID}
+		switch a.config {
+		case "no-options":
+			// No configOptions at all: an adapter that offers nothing to set.
+		case "no-model":
+			res["configOptions"] = []any{map[string]any{
+				"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+				"currentValue": "auto",
+			}}
+		default:
+			res["configOptions"] = []any{map[string]any{
 				"id": "model", "name": "Model", "category": "model", "type": "select",
 				"currentValue": `["fake","model-1"]`,
-			}},
-		})
+			}}
+		}
+		a.reply(m.ID, res)
 	case "session/set_config_option":
-		a.reply(m.ID, map[string]any{})
+		if a.config == "refuse" {
+			a.replyErr(m.ID, -32602, "model not found")
+			return
+		}
+		if a.config != "confirm" {
+			a.reply(m.ID, map[string]any{})
+			return
+		}
+		var p struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		a.reply(m.ID, map[string]any{"configOptions": []any{map[string]any{
+			"id": p.ConfigID, "name": "Model", "currentValue": p.Value,
+		}}})
 	case "session/prompt":
 		go a.turn(m)
 	case "session/cancel":
