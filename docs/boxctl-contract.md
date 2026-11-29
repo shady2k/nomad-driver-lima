@@ -352,9 +352,10 @@ Error codes: `boxd_unavailable`, `busy`, `not_found`, `invalid_argument`,
 ## Executors
 
 An executor is one agent product, driven over the Agent Client Protocol. Three
-are known: `prime` (prime-agent), `opencode` and `claude` (claude-code-acp).
-Each one runs as one process per session, with its own home below `/run/boxd`,
-its own `--provider`/`--model` and its own transcript.
+are known: `prime` (prime-agent), `opencode` and `claude`
+(@agentclientprotocol/claude-agent-acp). Each one runs as one process per
+session, with its own home below `/run/boxd`, its own `--provider`/`--model`
+and its own transcript.
 
 An executor is not installed by the image: the image's `/opt/box` mount holds the
 bundle's `bin/`, and boxd puts that directory first on the `PATH` it gives an

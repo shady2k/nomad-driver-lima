@@ -363,12 +363,29 @@ where one is known, what would close it. Nothing here is a promise to fix it.
   cgroup). A process cannot be moved into a cgroup that has controllers enabled
   for children (the "no internal processes" rule), which is the usual cause of
   an I/O error on `cgroup.procs`.
-- **Resume works for prime only.** opencode keeps its own transcripts and the
-  adapter does not pass a resume flag, so `executor_session` stays empty and an
-  executor restart starts a fresh session; opencode does advertise
-  `session/load`, which a later change could use.
-- **The `claude` adapter was never exercised**, because its binary is absent on
-  the machines the project was built on.
+- **Resume works for prime only.** opencode and claude keep their own
+  transcripts and neither adapter is started with a resume flag, so
+  `executor_session` stays empty and an executor restart starts a fresh session.
+  Both advertise ACP `session/load` (claude-agent-acp 0.113.0 does, checked
+  against its `initialize` answer), which a later change could use: it would take
+  a branch in the session start (load instead of new), a transcript directory
+  per boxd session rather than the shared executor home, and a real transcript
+  to test against -- a transcript exists only after a turn that calls the model,
+  so the wiring cannot be verified without a paid request.
+- **The `claude` adapter is `@agentclientprotocol/claude-agent-acp` 0.113.0.**
+  The deprecated `@zed-industries/claude-code-acp` is gone. The adapter was
+  exercised against a real bundle without a model request: probe (`--version`),
+  ACP `initialize`, `session/new`, `session/set_config_option` for the model and
+  `session/close` (Go test `TestClaudeACPHandshake`); a turn against the gateway
+  is the integration suite's business. Two facts from its code and its answers:
+  the model is chosen through the ACP `model` config option (it accepts a bare
+  id, a dated id and a gateway's `<provider>/<model>` spelling, and resolves
+  them to the model it lists), and a headless session asks for tool permissions
+  with the standard ACP option kinds (`allow_once`, `allow_always`,
+  `reject_once`, `reject_always`), which boxd answers itself. An unknown model
+  is refused at `session/set_config_option` time (the adapter validates it with
+  the provider), and the session then runs the adapter's default model; the
+  journal has the error line saying so.
 - **The ACP findings are for prime-agent 0.9.8.** One session per process, no
   `session/load`, no `session/cancel` and the settings-file behaviour were
   verified on 0.9.8 while the image ships a 0.10.x guest.

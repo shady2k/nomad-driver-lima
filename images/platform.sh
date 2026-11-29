@@ -29,6 +29,8 @@
 #   lib/no-secrets.sh    the check a seal runs in the guest (guest/no-secrets.sh)
 #   tools/prime-agent/   the release tarball's contents, package.json beside the binary
 #   tools/opencode/      the npm package's contents (an npm tree)
+#   tools/claude-agent-acp/  the adapter's npm tree: its own files and a
+#                        node_modules/ assembled from tarballs
 #   addons/              --addons DIR, packed by images/addons-pack.sh (absent
 #                        when it is not given)
 #
@@ -145,7 +147,7 @@ mkdir -p "$OUT"
 [[ -d $OUT ]] || die "cannot create the output directory $OUT"
 
 log "platform bundle $VERSION linux/$ARCH (built_at $BUILT_AT)"
-log "executors pinned in $PINS: prime-agent $PRIME_AGENT_VERSION ($PRIME_AGENT_ARCH), opencode $OPENCODE_VERSION ($OPENCODE_NPM_PKG)"
+log "executors pinned in $PINS: prime-agent $PRIME_AGENT_VERSION ($PRIME_AGENT_ARCH), opencode $OPENCODE_VERSION ($OPENCODE_NPM_PKG), claude-agent-acp $CLAUDE_ACP_VERSION"
 
 # --- fetching ----------------------------------------------------------------
 download() { # download URL DEST
@@ -211,14 +213,16 @@ chmod 0755 "$PRIME_BIN"
 [[ -f $(dirname "$PRIME_BIN")/package.json ]] \
   || log "note: the prime-agent tarball has no package.json beside its binary"
 
-# opencode: the npm package that carries the binary of this architecture, fetched
-# from the registry as a tarball. The launcher package (@opencode/cli) installs it
-# through a postinstall script, which needs the target CPU; the per-arch package
-# is the same bytes without that step, and one platform instead of four.
-log "opencode $OPENCODE_VERSION ($OPENCODE_NPM_PKG)"
-META_URL=$NPM_REGISTRY${OPENCODE_NPM_PKG}/$OPENCODE_VERSION
-download "$META_URL" "$WORK/download/opencode-meta.json"
-NPM_TARBALL_URL=$(python3 - "$WORK/download/opencode-meta.json" "$OPENCODE_VERSION" "$OPENCODE_NPM_PKG" <<'PY'
+# npm_tarball_url NAME VERSION -- the tarball the registry publishes for that
+# version of that package, read from its metadata. The name and the version are
+# checked, and a proxy registry that answers a version's URL with the whole
+# package document is understood.
+npm_tarball_url() { # npm_tarball_url NAME VERSION
+  local name=$1 version=$2 meta url
+  meta=$WORK/download/npm-$(printf '%s-%s' "$name" "$version" | tr '/@' '__').json
+  url=$NPM_REGISTRY$name/$version
+  download "$url" "$meta"
+  python3 - "$meta" "$version" "$name" <<'PY'
 import json, sys
 
 doc = json.load(open(sys.argv[1]))
@@ -236,7 +240,15 @@ if not tarball:
     sys.exit("the registry metadata carries no dist.tarball")
 print(tarball)
 PY
-) || die "cannot read the npm metadata at $META_URL"
+}
+
+# opencode: the npm package that carries the binary of this architecture, fetched
+# from the registry as a tarball. The launcher package (@opencode/cli) installs it
+# through a postinstall script, which needs the target CPU; the per-arch package
+# is the same bytes without that step, and one platform instead of four.
+log "opencode $OPENCODE_VERSION ($OPENCODE_NPM_PKG)"
+NPM_TARBALL_URL=$(npm_tarball_url "$OPENCODE_NPM_PKG" "$OPENCODE_VERSION") \
+  || die "cannot read the npm metadata at $NPM_REGISTRY$OPENCODE_NPM_PKG/$OPENCODE_VERSION"
 download "$NPM_TARBALL_URL" "$WORK/download/opencode.tgz"
 # The pin is the registry's own integrity for this version: the same check npm
 # makes, made here so that an arm64 bundle can be built on an amd64 host.
@@ -253,6 +265,44 @@ OPENCODE_BIN=$(find "$STAGE/tools/opencode" -maxdepth 3 -type f -name opencode -
 [[ -n $OPENCODE_BIN ]] || die "the opencode package has no opencode binary"
 chmod 0755 "$OPENCODE_BIN"
 
+# claude-agent-acp: the Agent Client Protocol adapter for Claude Code (npm
+# package @agentclientprotocol/claude-agent-acp) and every package it resolves
+# to. There is no install step: `npm install` would run postinstall scripts, and
+# one of them picks the SDK's binary for the CPU of the host that runs it, so an
+# arm64 bundle could not be built on an amd64 host. Every tarball is fetched from
+# the registry and unpacked where npm's own tree would put it instead -- the
+# adapter's files at the tool's root, its dependencies under node_modules/ --
+# which is also what keeps the archive a function of the pins alone.
+#
+# Node itself is not in the bundle: the image ships it, and bin/claude-agent-acp
+# runs the adapter through its "#!/usr/bin/env node" line.
+log "claude-agent-acp $CLAUDE_ACP_VERSION"
+[[ -n ${CLAUDE_ACP_PKGS:-} ]] \
+  || die "the pin file $PINS names no claude-agent-acp: CLAUDE_ACP_PKGS is empty"
+CLAUDE_ACP_DIR=$STAGE/tools/claude-agent-acp
+install -d -m 0755 "$CLAUDE_ACP_DIR/node_modules"
+while read -r pkg ver integrity; do
+  [[ -n $pkg ]] || continue
+  dest=$CLAUDE_ACP_DIR/node_modules/$pkg
+  if [[ $pkg == '@agentclientprotocol/claude-agent-acp' ]]; then
+    dest=$CLAUDE_ACP_DIR
+  fi
+  tgz=$WORK/download/claude-acp-$(printf '%s-%s' "$pkg" "$ver" | tr '/@' '__').tgz
+  url=$(npm_tarball_url "$pkg" "$ver") \
+    || die "cannot read the npm metadata at $NPM_REGISTRY$pkg/$ver"
+  download "$url" "$tgz"
+  verify_npm_integrity "$tgz" "$integrity"
+  install -d -m 0755 "$dest"
+  # npm tarballs carry everything under package/.
+  tar -xzf "$tgz" -C "$dest" --strip-components=1 \
+    || die "cannot unpack $pkg $ver"
+done <<<"$CLAUDE_ACP_PKGS"
+CLAUDE_ACP_BIN=$CLAUDE_ACP_DIR/dist/index.js
+[[ -f $CLAUDE_ACP_BIN ]] || die "the claude-agent-acp package has no dist/index.js"
+# npm marks a package's bin executable on install; a tarball keeps the mode it
+# was published with, and this file is not executable in it.
+chmod 0755 "$CLAUDE_ACP_BIN"
+
 # --- the links the guest runs --------------------------------------------------
 # Every link is relative and points into the bundle: bin/<name> -> ../tools/<name>/...
 link_tool() { # link_tool NAME BINARY
@@ -268,6 +318,7 @@ PY
 }
 link_tool prime-agent "$PRIME_BIN"
 link_tool opencode "$OPENCODE_BIN"
+link_tool claude-agent-acp "$CLAUDE_ACP_BIN"
 
 # --- boxd ----------------------------------------------------------------------
 # The binary is the one --boxd names; its architecture is checked against --arch,
@@ -366,16 +417,16 @@ install -m 0755 "$ROOT/guest/no-secrets.sh" "$STAGE/lib/no-secrets.sh"
 # --- manifest -------------------------------------------------------------------
 log "manifest"
 python3 - "$STAGE/manifest.json" "$VERSION" "$ARCH" "$BOXD_VERSION" "$BUILT_AT" \
-  "$PRIME_AGENT_VERSION" "$OPENCODE_VERSION" "$ADDONS_JSON" <<'PY' || die "cannot write the manifest"
+  "$PRIME_AGENT_VERSION" "$OPENCODE_VERSION" "$CLAUDE_ACP_VERSION" "$ADDONS_JSON" <<'PY' || die "cannot write the manifest"
 import json, sys
 
-path, version, arch, boxd, built_at, prime, opencode, addons = sys.argv[1:9]
+path, version, arch, boxd, built_at, prime, opencode, claude, addons = sys.argv[1:10]
 doc = {
     "schema": 1,
     "version": version,
     "arch": arch,
     "boxd": boxd,
-    "tools": {"prime-agent": prime, "opencode": opencode},
+    "tools": {"prime-agent": prime, "opencode": opencode, "claude-agent-acp": claude},
     "addons": json.loads(addons),
     "built_at": built_at,
 }
@@ -435,10 +486,10 @@ SIZE=$(file_size "$ARCHIVE")
 # The index entry, as one line on stdout: images/publish.sh --platform reads it,
 # and a person reading a build log sees what was built.
 python3 - "$VERSION" "$ARCH" "$(basename "$ARCHIVE")" "$SHA" "$SIZE" "$BUILT_AT" "$BOXD_VERSION" \
-  "$PRIME_AGENT_VERSION" "$OPENCODE_VERSION" <<'PY'
+  "$PRIME_AGENT_VERSION" "$OPENCODE_VERSION" "$CLAUDE_ACP_VERSION" <<'PY'
 import json, sys
 
-version, arch, name, sha, size, built_at, boxd, prime, opencode = sys.argv[1:10]
+version, arch, name, sha, size, built_at, boxd, prime, opencode, claude = sys.argv[1:11]
 print(json.dumps({
     "version": version,
     "arch": arch,
@@ -447,7 +498,7 @@ print(json.dumps({
     "size": int(size),
     "built_at": built_at,
     "boxd": boxd,
-    "tools": {"prime-agent": prime, "opencode": opencode},
+    "tools": {"prime-agent": prime, "opencode": opencode, "claude-agent-acp": claude},
 }))
 PY
 

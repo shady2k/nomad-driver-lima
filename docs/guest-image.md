@@ -39,8 +39,8 @@ images/publish.sh amd64 1.0.0                         # both into BOX_STORE_URL
 ```
 
 `images/platform.sh` builds the bundle on a Linux build host with no VM: it
-downloads the executors as their own tarballs (a release asset and an npm
-package) at the versions `images/pins.sh` pins, checks every digest, and writes a
+downloads the executors as their own tarballs (a release asset and npm packages)
+at the versions `images/pins.sh` pins, checks every digest, and writes a
 deterministic archive. `images/build.sh` runs the recipe (`images/provision.sh`)
 inside a Lima instance of the Ubuntu cloud image, writes the stub `boxd.service`
 from the boxd of the same source, runs `guest/no-secrets.sh` before the disk is
@@ -76,7 +76,9 @@ bin/boxctl           symlink -> boxd
 bin/<tool>           symlink into the tool's own directory
 lib/no-secrets.sh    guest/no-secrets.sh, the check a seal runs in the guest
 tools/<name>/...     each executor's full install directory (prime-agent needs
-                     its package.json beside the binary; opencode is an npm tree)
+                     its package.json beside the binary; opencode is an npm tree;
+                     claude-agent-acp is an npm tree too, its own files at the
+                     tool's root and its dependencies in node_modules/)
 addons/...           the operator's add-ons, absent when there are none
 ```
 
@@ -94,7 +96,13 @@ The same inputs give the same bytes, `built_at` included: it comes from
 `--built-at` or `SOURCE_DATE_EPOCH` when they are set and is the current time
 otherwise. An `arm64` bundle builds on an `amd64` host -- nothing in the archive
 is executed while it is built -- because the executors are fetched as their own
-per-architecture tarballs instead of being installed.
+per-architecture tarballs instead of being installed. That is also why
+claude-agent-acp is unpacked by hand: `npm install` would run postinstall
+scripts, and the Claude Agent SDK's postinstall picks the binary of the host's
+CPU. Its per-architecture package is one line of the pin file instead, and Node
+itself is not in the bundle: the image ships it, and `bin/claude-agent-acp` runs
+the adapter through its `#!/usr/bin/env node` line, which the image's `PATH`
+satisfies.
 
 ### Which boxd a bundle carries
 
@@ -602,7 +610,7 @@ are where the defaults are written down.
 | variable | what it moves |
 | --- | --- |
 | `BOX_MIRROR_APT`, `BOX_MIRROR_APT_SECURITY` | the Ubuntu archive and its security suite |
-| `BOX_MIRROR_NPM`, `BOX_MIRROR_PYPI` | the npm registry (the bundle's opencode comes from it too), the pip and uv index |
+| `BOX_MIRROR_NPM`, `BOX_MIRROR_PYPI` | the npm registry (the bundle's opencode, claude-agent-acp and its npm tree come from it too), the pip and uv index |
 | `BOX_MIRROR_GO`, `BOX_MIRROR_GO_DIST` | the Go module proxy, the Go release tarballs |
 | `BOX_MIRROR_GITHUB`, `BOX_MIRROR_NODE` | GitHub release assets (the bundle's prime-agent comes from there too), the Node.js release files |
 | `BOX_MIRROR_DOCKER` | a Docker Hub registry mirror in `/etc/docker/daemon.json` |
@@ -670,7 +678,7 @@ image expects a bundle. Each platform entry holds `url`, `sha256`, `size`,
         "size": 150000000,
         "built_at": "2026-01-01T00:00:00Z",
         "boxd": "1.0.0",
-        "tools": {"prime-agent": "0.10.2", "opencode": "2.2.5"}
+        "tools": {"prime-agent": "0.10.2", "opencode": "2.2.5", "claude-agent-acp": "0.113.0"}
       }
     }
   }

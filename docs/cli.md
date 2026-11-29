@@ -932,6 +932,13 @@ Two sessions in one box are normal; two writers in one working copy are what a
 lost edit, a surprise rebase and a half-written file look like afterwards. The
 session is created anyway and the exit code stays `0`.
 
+`--model` takes `<provider>/<model>` or, for an adapter that carries its own list
+of models, the model id alone. `claude` accepts both `claude-sonnet-5-5` and
+`shady2k-gateway/claude-sonnet-5-5` and resolves either to the model its adapter
+lists (`sonnet`); a model it does not know is refused by the adapter, which the
+journal records as an error (`box events`) while the session runs the adapter's
+default model.
+
 ### `box session ls <id>`
 
 ### `box session close <id> <session>`
